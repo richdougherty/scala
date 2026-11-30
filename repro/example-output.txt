@@ -1,0 +1,5 @@
+---- stock 2.13.18
+isCompleted() on a future of a cycle round: still running after 2 s (spinning: RUNNABLE)
+cycle: 300000 rounds, 74064 with a Link cycle (3.8 s)
+---- fixed 2.13.18
+cycle: 300000 rounds, 0 with a Link cycle (0.9 s)

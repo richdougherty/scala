@@ -1,0 +1,116 @@
+diff --git a/library/src/scala/concurrent/impl/Promise.scala b/library/src/scala/concurrent/impl/Promise.scala
+index a6a80174..67cf7728 100644
+--- a/library/src/scala/concurrent/impl/Promise.scala
++++ b/library/src/scala/concurrent/impl/Promise.scala
+@@ -409,12 +409,30 @@ private[concurrent] object Promise {
+           val l = if (link ne null) link else new Link(target)
+           val p = l.promise(this)
+           if ((this ne p) && compareAndSet(state, l)) {
+-            if (state ne Noop) p.dispatchOrAddCallbacks(p.get(), state.asInstanceOf[Callbacks[T]]) // Noop-check is important here
++            // `p` was the root when we looked, but it may have been linked since. Find the root now:
++            // if the way leads back here, our link closed a cycle (futures whose functions return
++            // each other), so undo it, as `this eq p` would have; otherwise point our link at the
++            // current root, so a stale chain isn't kept alive behind it (an endless flatMap loop
++            // run by several threads could otherwise keep every level reachable).
++            val q = rootAfterLink(p)
++            if (q eq null) compareAndSet(l, state)
++            else {
++              if (q ne p) l.compareAndSet(p, q)
++              if (state ne Noop) q.dispatchOrAddCallbacks(q.get(), state.asInstanceOf[Callbacks[T]]) // Noop-check is important here
++            }
+           } else linkRootOf(p, l)
+         } else /* if (state.isInstanceOf[Link[T]]) */
+           state.asInstanceOf[Link[T]].promise(this).linkRootOf(target, link)
+       }
+ 
++    /** The root reached by following links from `p`, without compressing them; null if they lead back here. */
++    @tailrec private final def rootAfterLink(p: DefaultPromise[T]): DefaultPromise[T] | Null =
++      if (p eq this) null
++      else {
++        val s = p.get()
++        if (s.isInstanceOf[Link[?]]) rootAfterLink(s.asInstanceOf[Link[T]].get()) else p
++      }
++
+     /** Unlinks (removes) the link chain if the root is discovered to be already completed,
+      *  and completes the `owner` with that result.
+      *
+diff --git a/library/test/scala/concurrent/FutureTest.scala b/library/test/scala/concurrent/FutureTest.scala
+index 59b9216e..562f676f 100644
+--- a/library/test/scala/concurrent/FutureTest.scala
++++ b/library/test/scala/concurrent/FutureTest.scala
+@@ -1,9 +1,11 @@
+ 
+ package scala.concurrent
+ 
+-import org.junit.Assert.{assertEquals, assertTrue}
++import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
+ import org.junit.Test
+ 
++import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenceArray}
++
+ import tools.AssertUtil.*
+ import scala.util.{Success, Try}
+ import duration.Duration.{Inf, Undefined}
+@@ -199,6 +201,62 @@ class FutureTest {
+     }
+   }
+ 
++  // Two flatMaps whose functions return each other's result can never complete. When both are linked
++  // at the same time, their promises must not link to each other: every later call on either future
++  // (`isCompleted`, `onComplete`, `toString`, ...) would then loop forever.
++  @Test def concurrentLinkingMakesNoCycle(): Unit = {
++    def linkedTo(f: Future[?]): Future[?] | Null = f.asInstanceOf[DefaultPromise[?]].get() match {
++      case l: impl.Promise.Link[?] => l.get()
++      case _ => null
++    }
++    // Follows links from `f` without compressing them, as `isCompleted` would
++    def inCycle(f: Future[?]): Boolean = {
++      var p: Future[?] | Null = linkedTo(f)
++      var steps = 0
++      while ((p ne null) && (p ne f) && steps < 10) { p = linkedTo(p); steps += 1 }
++      p eq f
++    }
++
++    val rounds = 10000
++    val gates = new AtomicReferenceArray[Promise[Unit]](2)
++    val go, done = new AtomicInteger
++    val stop = new AtomicBoolean
++    val completers = List.tabulate(2)(i => new Thread(() => {
++      var r = 1
++      while (r <= rounds && !stop.get) {
++        while (go.get < r && !stop.get) Thread.onSpinWait()
++        if (!stop.get) {
++          gates.get(i).success(())
++          done.incrementAndGet()
++        }
++        r += 1
++      }
++    }))
++    completers.foreach(_.start())
++
++    var cycles = 0
++    var r = 0
++    try {
++      while (cycles == 0 && r < rounds) {
++        r += 1
++        val a, b = Promise[Unit]()
++        val o = new Array[Future[Int]](2)
++        o(0) = a.future.flatMap(_ => o(1))(using ExecutionContext.parasitic)
++        o(1) = b.future.flatMap(_ => o(0))(using ExecutionContext.parasitic)
++        gates.set(0, a)
++        gates.set(1, b)
++        go.set(r) // both threads now complete their gate, and so link o(0) and o(1), at about the same time
++        while (done.get < 2 * r) Thread.onSpinWait()
++        if (inCycle(o(0)) || inCycle(o(1))) cycles += 1
++        else assertFalse(o(0).isCompleted || o(1).isCompleted)
++      }
++    } finally {
++      stop.set(true)
++      completers.foreach(_.join())
++    }
++    assertEquals(s"rounds whose futures link to each other, in $r rounds", 0, cycles)
++  }
++
+   @Test def completedWaitUndefined(): Unit = {
+     assertThrows[IllegalArgumentException](Await.result(Future.successful(1), Undefined))
+     assertThrows[IllegalArgumentException](Await.ready(Future.successful(1), Undefined))
