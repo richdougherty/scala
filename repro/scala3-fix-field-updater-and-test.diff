@@ -1,0 +1,151 @@
+diff --git a/library/src/scala/collection/concurrent/RDCSS_DescriptorBase.java b/library/src/scala/collection/concurrent/RDCSS_DescriptorBase.java
+new file mode 100644
+index 00000000..1157a6c0
+--- /dev/null
++++ b/library/src/scala/collection/concurrent/RDCSS_DescriptorBase.java
+@@ -0,0 +1,33 @@
++/*
++ * Scala (https://www.scala-lang.org)
++ *
++ * Copyright EPFL and Lightbend, Inc. dba Akka
++ *
++ * Licensed under Apache License 2.0
++ * (http://www.apache.org/licenses/LICENSE-2.0).
++ *
++ * See the NOTICE file distributed with this work for
++ * additional information regarding copyright ownership.
++ */
++
++package scala.collection.concurrent;
++
++import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
++
++abstract class RDCSS_DescriptorBase {
++
++    static final int UNDECIDED = 0;
++    static final int COMMIT = 1;
++    static final int ABORT = 2;
++
++    static final AtomicIntegerFieldUpdater<RDCSS_DescriptorBase> updater =
++            AtomicIntegerFieldUpdater.newUpdater(RDCSS_DescriptorBase.class, "decision");
++
++    // Whether the root swap commits. Decided once, by the first thread to complete the descriptor.
++    volatile int decision = UNDECIDED;
++
++    void decide(int verdict) {
++        updater.compareAndSet(this, UNDECIDED, verdict);
++    }
++
++}
+diff --git a/library/src/scala/collection/concurrent/TrieMap.scala b/library/src/scala/collection/concurrent/TrieMap.scala
+index 8eaa9e74..75601b71 100644
+--- a/library/src/scala/collection/concurrent/TrieMap.scala
++++ b/library/src/scala/collection/concurrent/TrieMap.scala
+@@ -705,9 +705,8 @@ private[concurrent] object CNode {
+ }
+ 
+ 
+-private[concurrent] case class RDCSS_Descriptor[K, V](old: INode[K, V], expectedmain: MainNode[K, V] | Null, nv: INode[K, V]) {
+-  @volatile var committed = false
+-}
++private[concurrent] case class RDCSS_Descriptor[K, V](old: INode[K, V], expectedmain: MainNode[K, V] | Null, nv: INode[K, V])
++  extends RDCSS_DescriptorBase
+ 
+ 
+ /** A concurrent hash-trie or TrieMap is a concurrent thread-safe lock-free
+@@ -800,21 +799,12 @@ final class TrieMap[K, V] private (r: AnyRef, rtupd: AtomicReferenceFieldUpdater
+       case in: INode[K, V] @uc => in
+       case desc: RDCSS_Descriptor[K, V] @uc =>
+         val RDCSS_Descriptor(ov, exp, nv) = desc
+-        if (abort) {
+-          if (CAS_ROOT(desc, ov)) ov
+-          else RDCSS_Complete(abort)
+-        } else {
+-          val oldmain = ov.gcasRead(this)
+-          if (oldmain eq exp) {
+-            if (CAS_ROOT(desc, nv)) {
+-              desc.committed = true
+-              nv
+-            } else RDCSS_Complete(abort)
+-          } else {
+-            if (CAS_ROOT(desc, ov)) ov
+-            else RDCSS_Complete(abort)
+-          }
+-        }
++        if (desc.decision == RDCSS_DescriptorBase.UNDECIDED)
++          desc.decide(if (abort || (ov.gcasRead(this) ne exp)) RDCSS_DescriptorBase.ABORT else RDCSS_DescriptorBase.COMMIT)
++        // Every thread installs the root the decision names, so they all agree on the outcome
++        val next = if (desc.decision == RDCSS_DescriptorBase.COMMIT) nv else ov
++        if (CAS_ROOT(desc, next)) next
++        else RDCSS_Complete(abort)
+       case x => throw new MatchError(x)
+     }
+   }
+@@ -823,7 +813,7 @@ final class TrieMap[K, V] private (r: AnyRef, rtupd: AtomicReferenceFieldUpdater
+     val desc = RDCSS_Descriptor(ov, expectedmain, nv)
+     if (CAS_ROOT(ov, desc)) {
+       RDCSS_Complete(abort = false)
+-      /*READ*/desc.committed
++      desc.decision == RDCSS_DescriptorBase.COMMIT
+     } else false
+   }
+ 
+diff --git a/library/test/scala/collection/concurrent/TrieMapTest.scala b/library/test/scala/collection/concurrent/TrieMapTest.scala
+index 1dbf25fb..46bab0be 100644
+--- a/library/test/scala/collection/concurrent/TrieMapTest.scala
++++ b/library/test/scala/collection/concurrent/TrieMapTest.scala
+@@ -3,6 +3,8 @@ package scala.collection.concurrent
+ import org.junit.Test
+ import org.junit.Assert.assertEquals
+ 
++import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
++
+ import scala.util.hashing.Hashing
+ import tools.AssertUtil.assertThrows
+ import scala.util.chaining.*
+@@ -705,4 +707,45 @@ class TrieMapTest {
+     assert(!TrieMap.from((1 to 10).map(x => x -> x)).isEmpty)
+     assert(!TrieMap.from((1 to 100).map(x => x -> x)).isEmpty)
+   }
++
++  // Once a `clear()` has taken effect, it must not also remove entries put after that.
++  // Readers complete the clearer's root swap for it, which is where it could run twice.
++  @Test
++  def clearDoesNotRemoveLaterPuts(): Unit = {
++    val m = TrieMap[String, Int]()
++    val started, finished = new AtomicLong
++    val stop = new AtomicBoolean
++    val clearer = new Thread(() =>
++      while (!stop.get) {
++        m.update("a", 1)
++        started.incrementAndGet()
++        m.clear()
++        finished.incrementAndGet()
++      })
++    val readers = List.fill(2)(new Thread(() => while (!stop.get) m.get("x")))
++    val threads = clearer :: readers
++    threads.foreach(_.start())
++
++    val deadline = System.nanoTime + 5L * 1000 * 1000 * 1000
++    var checks, lost = 0
++    try {
++      while (lost == 0 && checks < 20000 && System.nanoTime < deadline) {
++        val n = started.get
++        // Only when exactly clear number `n` is running, and has already removed "a"
++        if (finished.get == n - 1 && m.get("a").isEmpty) {
++          m.put("w", 1)
++          while (finished.get < n && System.nanoTime < deadline) Thread.onSpinWait()
++          if (finished.get == n && started.get == n) {
++            checks += 1
++            if (m.get("w").isEmpty && started.get == n) lost += 1
++          }
++          m.remove("w")
++        }
++      }
++    } finally {
++      stop.set(true)
++      threads.foreach(_.join())
++    }
++    assertEquals(s"puts removed by a clear() that had already taken effect, in $checks checks", 0, lost)
++  }
+ }

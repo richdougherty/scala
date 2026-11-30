@@ -1,0 +1,113 @@
+diff --git a/library/src/scala/collection/concurrent/TrieMap.scala b/library/src/scala/collection/concurrent/TrieMap.scala
+index 8eaa9e74..362d1bdc 100644
+--- a/library/src/scala/collection/concurrent/TrieMap.scala
++++ b/library/src/scala/collection/concurrent/TrieMap.scala
+@@ -707,6 +707,10 @@ private[concurrent] object CNode {
+ 
+ private[concurrent] case class RDCSS_Descriptor[K, V](old: INode[K, V], expectedmain: MainNode[K, V] | Null, nv: INode[K, V]) {
+   @volatile var committed = false
++  /** Whether the swap commits, decided once by whichever thread gets there first: 0 undecided, 1 commit, 2 abort.
++   *  Everyone then installs the same root, and the owner reads its result from here, not from a flag
++   *  that a completing thread sets only after its CAS. */
++  private[concurrent] val decision = new AtomicInteger(0)
+ }
+ 
+ 
+@@ -800,21 +804,15 @@ final class TrieMap[K, V] private (r: AnyRef, rtupd: AtomicReferenceFieldUpdater
+       case in: INode[K, V] @uc => in
+       case desc: RDCSS_Descriptor[K, V] @uc =>
+         val RDCSS_Descriptor(ov, exp, nv) = desc
+-        if (abort) {
+-          if (CAS_ROOT(desc, ov)) ov
+-          else RDCSS_Complete(abort)
+-        } else {
+-          val oldmain = ov.gcasRead(this)
+-          if (oldmain eq exp) {
+-            if (CAS_ROOT(desc, nv)) {
+-              desc.committed = true
+-              nv
+-            } else RDCSS_Complete(abort)
+-          } else {
+-            if (CAS_ROOT(desc, ov)) ov
+-            else RDCSS_Complete(abort)
+-          }
++        if (desc.decision.get == 0) {
++          val verdict = if (abort || (ov.gcasRead(this) ne exp)) 2 else 1
++          desc.decision.compareAndSet(0, verdict)
+         }
++        val commit = desc.decision.get == 1
++        if (commit) desc.committed = true
++        val next = if (commit) nv else ov
++        if (CAS_ROOT(desc, next)) next
++        else RDCSS_Complete(abort)
+       case x => throw new MatchError(x)
+     }
+   }
+@@ -823,7 +821,7 @@ final class TrieMap[K, V] private (r: AnyRef, rtupd: AtomicReferenceFieldUpdater
+     val desc = RDCSS_Descriptor(ov, expectedmain, nv)
+     if (CAS_ROOT(ov, desc)) {
+       RDCSS_Complete(abort = false)
+-      /*READ*/desc.committed
++      desc.decision.get == 1
+     } else false
+   }
+ 
+diff --git a/library/test/scala/collection/concurrent/TrieMapTest.scala b/library/test/scala/collection/concurrent/TrieMapTest.scala
+index 1dbf25fb..46bab0be 100644
+--- a/library/test/scala/collection/concurrent/TrieMapTest.scala
++++ b/library/test/scala/collection/concurrent/TrieMapTest.scala
+@@ -3,6 +3,8 @@ package scala.collection.concurrent
+ import org.junit.Test
+ import org.junit.Assert.assertEquals
+ 
++import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
++
+ import scala.util.hashing.Hashing
+ import tools.AssertUtil.assertThrows
+ import scala.util.chaining.*
+@@ -705,4 +707,45 @@ class TrieMapTest {
+     assert(!TrieMap.from((1 to 10).map(x => x -> x)).isEmpty)
+     assert(!TrieMap.from((1 to 100).map(x => x -> x)).isEmpty)
+   }
++
++  // Once a `clear()` has taken effect, it must not also remove entries put after that.
++  // Readers complete the clearer's root swap for it, which is where it could run twice.
++  @Test
++  def clearDoesNotRemoveLaterPuts(): Unit = {
++    val m = TrieMap[String, Int]()
++    val started, finished = new AtomicLong
++    val stop = new AtomicBoolean
++    val clearer = new Thread(() =>
++      while (!stop.get) {
++        m.update("a", 1)
++        started.incrementAndGet()
++        m.clear()
++        finished.incrementAndGet()
++      })
++    val readers = List.fill(2)(new Thread(() => while (!stop.get) m.get("x")))
++    val threads = clearer :: readers
++    threads.foreach(_.start())
++
++    val deadline = System.nanoTime + 5L * 1000 * 1000 * 1000
++    var checks, lost = 0
++    try {
++      while (lost == 0 && checks < 20000 && System.nanoTime < deadline) {
++        val n = started.get
++        // Only when exactly clear number `n` is running, and has already removed "a"
++        if (finished.get == n - 1 && m.get("a").isEmpty) {
++          m.put("w", 1)
++          while (finished.get < n && System.nanoTime < deadline) Thread.onSpinWait()
++          if (finished.get == n && started.get == n) {
++            checks += 1
++            if (m.get("w").isEmpty && started.get == n) lost += 1
++          }
++          m.remove("w")
++        }
++      }
++    } finally {
++      stop.set(true)
++      threads.foreach(_.join())
++    }
++    assertEquals(s"puts removed by a clear() that had already taken effect, in $checks checks", 0, lost)
++  }
+ }

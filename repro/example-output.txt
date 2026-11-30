@@ -1,0 +1,2 @@
+stock 2.13.18: 736729 checks, 1962 puts wiped by a clear that had already taken effect  => BUG
+fixed 2.13.18: 715381 checks, 0 puts wiped by a clear that had already taken effect
